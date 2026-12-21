@@ -858,6 +858,8 @@ def _answers_follow_up(action: Action, today: date) -> bool:
 
 def _next_follow_up_days(lead: Lead) -> int | None:
     """Days until the next follow-up, counting the touch just sent (None: stop chasing)."""
+    if lead.do_not_contact:  # suppressed while the send was in flight
+        return None
     if lead.status != Lead.Status.CONTACTED:
         return FOLLOW_UP_DAYS
     touches = (
@@ -942,17 +944,6 @@ def send_email_to_lead(  # noqa: PLR0913
     if unreplaced:
         raise ValueError(f"Unreplaced placeholders found: {', '.join(unreplaced)}")
 
-    # An API send for this lead may be in flight (or unresolved): never send over it. The lead row lock is held to
-    # the end of the surrounding transaction (ATOMIC_REQUESTS), so an API send cannot slip in between.
-    with transaction.atomic():
-        Lead.objects.select_for_update().filter(pk=lead.pk).first()
-        pending = lead.emails_sent.filter(status=EmailSent.Status.PENDING).first()
-    if pending is not None:
-        raise ValueError(
-            f"A send to this lead is still pending (email #{pending.pk}, started {pending.created_at:%Y-%m-%d %H:%M}). "
-            "Check Gmail's Sent folder, then resolve it under Sent Emails (Mark sent / Mark failed) first."
-        )
-
     gmail_connection = _get_gmail_connection(user)
 
     # Require Gmail connection when sending as a user
@@ -964,19 +955,29 @@ def send_email_to_lead(  # noqa: PLR0913
     from_email = _resolve_from_email(gmail_connection)
     bcc = bcc or []
 
-    # Create the EmailSent record first with PENDING status
-    email_sent = EmailSent.objects.create(
-        lead=lead,
-        contact=contact,
-        template=template,
-        from_email=from_email,
-        to=to,
-        bcc=bcc,
-        subject=subject,
-        body=body,
-        status=EmailSent.Status.PENDING,
-        sent_by=user if isinstance(user, User) else None,
-    )
+    # Another send to this lead may be in flight (or unresolved): never send over it. The check and our own PENDING row
+    # share one transaction under the lead lock, so two sends can't both pass, in a request or in a Celery worker.
+    with transaction.atomic():
+        Lead.objects.select_for_update().filter(pk=lead.pk).first()
+        pending = lead.emails_sent.filter(status=EmailSent.Status.PENDING).first()
+        if pending is not None:
+            raise ValueError(
+                f"A send to this lead is still pending (email #{pending.pk}, started "
+                f"{pending.created_at:%Y-%m-%d %H:%M}). Check Gmail's Sent folder, then resolve it under Sent Emails "
+                "(Mark sent / Mark failed) first."
+            )
+        email_sent = EmailSent.objects.create(
+            lead=lead,
+            contact=contact,
+            template=template,
+            from_email=from_email,
+            to=to,
+            bcc=bcc,
+            subject=subject,
+            body=body,
+            status=EmailSent.Status.PENDING,
+            sent_by=user if isinstance(user, User) else None,
+        )
 
     try:
         if gmail_connection:
@@ -984,18 +985,24 @@ def send_email_to_lead(  # noqa: PLR0913
             send_email_via_gmail(credentials, from_email, to, subject, body, bcc or None)
         else:
             _send_via_smtp(subject, body, from_email, to, bcc)
-
-        email_sent.status = EmailSent.Status.SENT
-        email_sent.sent_at = timezone.now()
-        email_sent.save()
-
     except Exception as e:
         email_sent.status = EmailSent.Status.FAILED
         email_sent.error_message = str(e)
         email_sent.save()
         raise
 
-    # Outside the try above: the email is delivered, so an error here must not mark it FAILED (or invite a resend)
+    # Delivered: from here on an error must never mark the email FAILED (that invites a resend). If this save fails,
+    # the row stays PENDING and blocks resends until someone checks Gmail's Sent folder.
+    try:
+        with transaction.atomic():
+            email_sent.status = EmailSent.Status.SENT
+            email_sent.sent_at = timezone.now()
+            email_sent.save()
+    except Exception:
+        logger.exception("Email #%s to lead %s was sent but could not be recorded as sent", email_sent.pk, lead.pk)
+        email_sent.refresh_from_db()
+        return email_sent
+
     try:
         with transaction.atomic():
             _apply_sent_effects(Lead.objects.select_for_update().get(pk=lead.pk), email_sent)

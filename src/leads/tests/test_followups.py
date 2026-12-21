@@ -5,6 +5,7 @@ from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.db import DatabaseError, connection, transaction
 from django.utils import timezone
 
 from leads import service
@@ -36,6 +37,11 @@ def send_admin_email(lead: Lead) -> EmailSent:
 
 def send_token_email(lead: Lead) -> None:
     service.finalize_sent(email(lead, "pending"))
+
+
+def break_the_transaction() -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM no_such_table")
 
 
 SENDERS = [send_dm, send_admin_email, send_token_email]
@@ -84,6 +90,7 @@ class TestClosing:
         ("name", "notes", "days"),
         [
             ("Follow up in January", "", 30),
+            ("Follow up with Anna", "", 1),
             ("Follow up someday", "", None),
             ("Follow up email", "my own reminder", 30),
             ("Send proposal", "", -10),
@@ -197,11 +204,62 @@ class TestAdminSendPath:
         assert old.status == Action.Status.PENDING
         assert Action.objects.count() == 1
 
-    def test_bookkeeping_error_never_marks_delivered_email_failed(self, lead: Lead) -> None:
-        with patch("leads.service._record_touch", side_effect=RuntimeError("boom")):
-            sent = send_admin_email(lead)
-        sent.refresh_from_db()
+    def test_bookkeeping_error_keeps_the_email_sent_and_rolls_back_the_rest(self, lead: Lead) -> None:
+        old = action(lead, "Follow up with Anna", days=-1)
+        with transaction.atomic():  # the request transaction (ATOMIC_REQUESTS)
+            with patch("leads.service.Action.objects.create", side_effect=lambda **_: break_the_transaction()):
+                sent = send_admin_email(lead)
+            sent.refresh_from_db()  # still usable: the error stayed inside the savepoint
+        lead.refresh_from_db()
+        old.refresh_from_db()
         assert sent.status == EmailSent.Status.SENT and sent.error_message == ""
+        assert lead.status == Lead.Status.NEW and lead.last_contact is None
+        assert old.status == Action.Status.PENDING
+
+    def test_error_saving_the_sent_row_leaves_it_pending(self, lead: Lead) -> None:
+        """The email is out: FAILED would allow a resend, PENDING blocks one until someone checks Gmail."""
+        real_save = EmailSent.save
+
+        def save(self: EmailSent, *args: t.Any, **kwargs: t.Any) -> None:
+            if self.status == EmailSent.Status.SENT:
+                raise DatabaseError("lost connection")
+            real_save(self, *args, **kwargs)
+
+        with patch.object(EmailSent, "save", save):
+            send_admin_email(lead)
+        assert EmailSent.objects.get(lead=lead).status == EmailSent.Status.PENDING
+        with pytest.raises(ValueError, match="still pending"):
+            send_admin_email(lead)
+
+    def test_pending_row_is_created_under_the_lead_lock(self, lead: Lead) -> None:
+        """Celery has no request transaction: check and reservation must share one, or two sends can both pass."""
+        depths: list[int] = []
+        real_create = EmailSent.objects.create
+        outside = len(connection.savepoint_ids)
+
+        def create(**kwargs: t.Any) -> EmailSent:
+            depths.append(len(connection.savepoint_ids))
+            return real_create(**kwargs)
+
+        with patch.object(EmailSent.objects, "create", create):
+            send_admin_email(lead)
+        assert depths == [outside + 1]
+
+
+@pytest.mark.parametrize("send", [send_admin_email, send_token_email])
+def test_no_follow_up_for_a_lead_suppressed_during_the_send(lead: Lead, send: t.Callable[[Lead], object]) -> None:
+    def suppress(*_: t.Any, **__: t.Any) -> None:
+        Lead.objects.filter(pk=lead.pk).update(do_not_contact=True)
+
+    if send is send_admin_email:
+        with patch("leads.service._send_via_smtp", side_effect=suppress):
+            send(lead)
+    else:
+        suppress()
+        send(lead)
+    lead.refresh_from_db()
+    assert lead.last_contact == timezone.localdate()
+    assert not Action.objects.filter(lead=lead).exists()
 
 
 def test_already_sent_message_is_idempotent(lead: Lead) -> None:

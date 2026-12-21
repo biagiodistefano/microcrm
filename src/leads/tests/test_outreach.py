@@ -9,6 +9,7 @@ import pytest
 from django.contrib import admin as django_admin
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
+from django.contrib.messages import get_messages
 from django.contrib.messages.storage.fallback import FallbackStorage
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import HttpRequest
@@ -629,9 +630,11 @@ class TestOutreachAdmin:
             ("set_status_org_created", "org_created"),
             ("set_status_first_event_live", "first_event_live"),
         ]:
-            getattr(la, name)(req, Lead.objects.filter(pk=lead.pk))
+            # filtered by the old status, as when the changelist is filtered: the count must not be re-queried
+            getattr(la, name)(req, Lead.objects.filter(pk=lead.pk, status=lead.status))
             lead.refresh_from_db()
             assert lead.status == status
+            assert str(list(get_messages(req))[-1]).startswith("Updated 1 leads")
             assert "background" in la.display_status(lead)
 
 

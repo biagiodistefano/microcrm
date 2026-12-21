@@ -239,7 +239,7 @@ python cli.py jobs list --status completed
   last_contact, moves new/qualified to contacted and completes the lead's open follow-up actions: auto-created ones
   whatever their due date, hand-written "follow up ..." ones only once due. Then it schedules the next one: a `contacted`
   lead gets +4 days after the 1st touch, +7 after the 2nd and none from the 3rd (touches = sent DMs + sent emails); a
-  lead at any later status always gets +4.
+  lead at any later status always gets +4, a do-not-contact lead none.
 - **Sending drafts needs a personal token** (shared `X-API-Key` alone gets 403): `POST /email-drafts/{id}/send` and
   `POST /email-drafts/send` `{draft_ids}` (max 10) send only drafts assigned to the token's user, from their Gmail, via
   `service.send_draft_as_user`. Per-draft refusals (reported as `reasons`, nothing sent): not assigned, do-not-contact,
