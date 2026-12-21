@@ -555,6 +555,7 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
         "set_status_replied",
         "set_status_qualified",
         "set_status_call_booked",
+        "set_status_demo_done",
         "set_status_org_created",
         "set_status_first_event_live",
         "set_status_converted",
@@ -966,6 +967,11 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
         queryset.update(status=models.Lead.Status.CALL_BOOKED)
         self.message_user(request, f"Updated {queryset.count()} leads to Call booked", messages.SUCCESS)
 
+    @admin.action(description="→ Set status: Demo done")
+    def set_status_demo_done(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
+        queryset.update(status=models.Lead.Status.DEMO_DONE)
+        self.message_user(request, f"Updated {queryset.count()} leads to Demo done", messages.SUCCESS)
+
     @admin.action(description="→ Set status: Org created")
     def set_status_org_created(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
         queryset.update(status=models.Lead.Status.ORG_CREATED)
@@ -1115,6 +1121,7 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
             models.Lead.Status.REPLIED: "#8b5cf6",  # violet
             models.Lead.Status.QUALIFIED: "#10b981",  # green
             models.Lead.Status.CALL_BOOKED: "#06b6d4",  # cyan
+            models.Lead.Status.DEMO_DONE: "#d946ef",  # fuchsia
             models.Lead.Status.ORG_CREATED: "#6366f1",  # indigo
             models.Lead.Status.FIRST_EVENT_LIVE: "#14b8a6",  # teal
             models.Lead.Status.CONVERTED: "#059669",  # darker green

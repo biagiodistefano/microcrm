@@ -125,6 +125,10 @@ class TestStatus:
             ("qualified", "replied", "qualified"),
             ("contacted", "converted", "converted"),
             ("call_booked", "org_created", "org_created"),
+            ("call_booked", "demo_done", "demo_done"),
+            ("demo_done", "call_booked", "demo_done"),
+            ("demo_done", "org_created", "org_created"),
+            ("lost", "demo_done", "demo_done"),
             ("org_created", "first_event_live", "first_event_live"),
             ("lost", "new", "lost"),  # primary lost, nobody beyond contacted: keep primary's
             ("new", "lost", "lost"),  # primary new -> lost

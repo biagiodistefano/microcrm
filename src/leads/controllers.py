@@ -109,8 +109,8 @@ class LeadController(ControllerBase):
         via the `search` query parameter.
 
         Filter options:
-        - status: Filter by lead status (new, contacted, replied, qualified, call_booked, org_created,
-          first_event_live, converted, lost)
+        - status: Filter by lead status (new, contacted, replied, qualified, call_booked, demo_done,
+          org_created, first_event_live, converted, lost)
         - external_ref: Filter by external reference (case-insensitive exact match)
         - do_not_contact: true/false
         - source: source starts with (case-insensitive)

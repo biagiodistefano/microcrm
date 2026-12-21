@@ -138,7 +138,7 @@ def leads_list(
     status: str | None = typer.Option(
         None,
         "--status",
-        help="Filter by status (new, contacted, replied, qualified, call_booked, org_created, ...)",
+        help="Filter by status (new, contacted, replied, qualified, call_booked, demo_done, ...)",
     ),
     external_ref: str | None = typer.Option(None, "--external-ref", help="Filter by external reference"),
     do_not_contact: bool | None = typer.Option(None, "--do-not-contact/--contactable", help="Filter by suppression"),
