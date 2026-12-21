@@ -70,6 +70,7 @@ class Lead(models.Model):
         REPLIED = "replied", "Replied"
         QUALIFIED = "qualified", "Qualified"
         CALL_BOOKED = "call_booked", "Call booked"
+        DEMO_DONE = "demo_done", "Demo done"
         ORG_CREATED = "org_created", "Org created"
         FIRST_EVENT_LIVE = "first_event_live", "First event live"
         CONVERTED = "converted", "Converted"

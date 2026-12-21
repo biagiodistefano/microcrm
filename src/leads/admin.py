@@ -555,6 +555,7 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
         "set_status_replied",
         "set_status_qualified",
         "set_status_call_booked",
+        "set_status_demo_done",
         "set_status_org_created",
         "set_status_first_event_live",
         "set_status_converted",
@@ -937,8 +938,8 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
     # Bulk actions for status
     @admin.action(description="→ Set status: Contacted")
     def set_status_contacted(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.CONTACTED)
-        self.message_user(request, f"Updated {queryset.count()} leads to Contacted", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.CONTACTED)
+        self.message_user(request, f"Updated {updated} leads to Contacted", messages.SUCCESS)
 
     @admin.action(description="⛔ Mark do not contact")
     def mark_do_not_contact_bulk(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
@@ -958,38 +959,43 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
 
     @admin.action(description="→ Set status: Replied")
     def set_status_replied(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.REPLIED)
-        self.message_user(request, f"Updated {queryset.count()} leads to Replied", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.REPLIED)
+        self.message_user(request, f"Updated {updated} leads to Replied", messages.SUCCESS)
 
     @admin.action(description="→ Set status: Call booked")
     def set_status_call_booked(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.CALL_BOOKED)
-        self.message_user(request, f"Updated {queryset.count()} leads to Call booked", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.CALL_BOOKED)
+        self.message_user(request, f"Updated {updated} leads to Call booked", messages.SUCCESS)
+
+    @admin.action(description="→ Set status: Demo done")
+    def set_status_demo_done(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
+        updated = queryset.update(status=models.Lead.Status.DEMO_DONE)
+        self.message_user(request, f"Updated {updated} leads to Demo done", messages.SUCCESS)
 
     @admin.action(description="→ Set status: Org created")
     def set_status_org_created(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.ORG_CREATED)
-        self.message_user(request, f"Updated {queryset.count()} leads to Org created", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.ORG_CREATED)
+        self.message_user(request, f"Updated {updated} leads to Org created", messages.SUCCESS)
 
     @admin.action(description="→ Set status: First event live")
     def set_status_first_event_live(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.FIRST_EVENT_LIVE)
-        self.message_user(request, f"Updated {queryset.count()} leads to First event live", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.FIRST_EVENT_LIVE)
+        self.message_user(request, f"Updated {updated} leads to First event live", messages.SUCCESS)
 
     @admin.action(description="→ Set status: Qualified")
     def set_status_qualified(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.QUALIFIED)
-        self.message_user(request, f"Updated {queryset.count()} leads to Qualified", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.QUALIFIED)
+        self.message_user(request, f"Updated {updated} leads to Qualified", messages.SUCCESS)
 
     @admin.action(description="✓ Set status: Converted")
     def set_status_converted(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.CONVERTED)
-        self.message_user(request, f"Updated {queryset.count()} leads to Converted", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.CONVERTED)
+        self.message_user(request, f"Updated {updated} leads to Converted", messages.SUCCESS)
 
     @admin.action(description="✗ Set status: Lost")
     def set_status_lost(self, request: HttpRequest, queryset: QuerySet[models.Lead]) -> None:
-        queryset.update(status=models.Lead.Status.LOST)
-        self.message_user(request, f"Updated {queryset.count()} leads to Lost", messages.SUCCESS)
+        updated = queryset.update(status=models.Lead.Status.LOST)
+        self.message_user(request, f"Updated {updated} leads to Lost", messages.SUCCESS)
 
     # Bulk actions for temperature
     @admin.action(description="🔵 Set temperature: Cold")
@@ -1115,6 +1121,7 @@ class LeadAdmin(ModelAdmin, SimpleHistoryAdmin, CityLinkMixin, LeadTypeLinkMixin
             models.Lead.Status.REPLIED: "#8b5cf6",  # violet
             models.Lead.Status.QUALIFIED: "#10b981",  # green
             models.Lead.Status.CALL_BOOKED: "#06b6d4",  # cyan
+            models.Lead.Status.DEMO_DONE: "#d946ef",  # fuchsia
             models.Lead.Status.ORG_CREATED: "#6366f1",  # indigo
             models.Lead.Status.FIRST_EVENT_LIVE: "#14b8a6",  # teal
             models.Lead.Status.CONVERTED: "#059669",  # darker green
@@ -1796,6 +1803,11 @@ class EmailDraftAdmin(SimpleHistoryAdmin, ModelAdmin):  # type: ignore[misc]
         Saves any pending form changes before sending to ensure the latest version is sent.
         """
         from django.http import HttpResponseRedirect
+
+        # A second click waits here until the first request is done; saving the instance would bring the draft back
+        if not models.EmailDraft.objects.select_for_update().filter(pk=instance.pk).exists():
+            messages.error(request, "This draft was already sent or deleted; nothing was sent.")
+            return HttpResponseRedirect(reverse("admin:leads_emaildraft_changelist"))
 
         # Save form data first if this is a POST with form fields
         if request.method == "POST" and "subject" in request.POST:

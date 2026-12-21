@@ -21,6 +21,7 @@ class TestLeadStatus:
             "replied",
             "qualified",
             "call_booked",
+            "demo_done",
             "org_created",
             "first_event_live",
             "converted",

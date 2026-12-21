@@ -3,8 +3,9 @@
 <div style="max-width: 48rem; padding: 1rem;">
   <h2>{{ title }}</h2>
   {% if action == "sent" %}
-  <p>Only do this if each email below shows in Gmail's <strong>Sent</strong> folder. The lead becomes
-  <em>contacted</em>, last contact is set to today, a follow-up action is created and any matching draft is removed.</p>
+  <p>Only do this if each email below shows in Gmail's <strong>Sent</strong> folder. A new or qualified lead becomes
+  <em>contacted</em>, last contact is set to today, the follow-ups this email answers are completed, the next one is
+  scheduled if there is one (not after the third message to a contacted lead, and never for do not contact) and any matching draft is removed.</p>
   {% else %}
   <p>Only do this if each email below does <strong>not</strong> show in Gmail's Sent folder. The lead can then be emailed again.</p>
   {% endif %}

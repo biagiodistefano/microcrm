@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import re
 import typing as t
-from datetime import timedelta
+from datetime import date, timedelta
 from urllib.parse import urlparse
 
 from django.conf import settings
@@ -58,10 +58,21 @@ MERGED_IDENTITY_FIELDS: tuple[str, ...] = LEAD_ONLY_MATCH_FIELDS
 # Fields filled on an existing lead only when currently blank
 LEAD_FILL_FIELDS: tuple[str, ...] = ("company", "notes", "source", "external_ref", *LEAD_MATCH_FIELDS)
 FOLLOW_UP_DAYS = 4
+SECOND_FOLLOW_UP_DAYS = 7
+# Days until the next follow-up of a still-`contacted` lead, indexed by touches sent minus one; none after the last
+CONTACTED_FOLLOW_UP_DAYS: tuple[int, ...] = (FOLLOW_UP_DAYS, SECOND_FOLLOW_UP_DAYS)
+EMAIL_FOLLOW_UP_NAME = "Follow up email"
+DM_FOLLOW_UP_NAME = "Follow up {channel} DM"
+AUTO_FOLLOW_UP_NOTES_PREFIX = "Follow up on "
+AUTO_FOLLOW_UP_NAMES: frozenset[str] = frozenset(
+    {EMAIL_FOLLOW_UP_NAME, *(DM_FOLLOW_UP_NAME.format(channel=c.label) for c in OutreachMessage.Channel)}
+)
+HAND_FOLLOW_UP_PREFIXES: tuple[str, ...] = ("follow up", "follow-up")
 SIGNATURE_SEPARATOR = "<p><br></p><p>--</p>"
 SIGNATURE_MARKER = "data-revel-signature"
 MAX_SEND_BATCH = 10
 STALE_PENDING_MINUTES = 15
+DUPLICATE_SEND_MINUTES = 10  # an identical email to the same recipients within this window is a double click
 
 logger = logging.getLogger(__name__)
 
@@ -834,6 +845,88 @@ def append_signature(body: str, user: User | None) -> str:
     return f"{body}{SIGNATURE_SEPARATOR}<div {SIGNATURE_MARKER}>{signature}</div>"
 
 
+def _answers_follow_up(action: Action, today: date) -> bool:
+    """Whether a touch sent today answers this open action.
+
+    Auto-created follow-ups always do; hand-written "follow up ..." ones only once they are due.
+    """
+    if action.name in AUTO_FOLLOW_UP_NAMES and action.notes.startswith(AUTO_FOLLOW_UP_NOTES_PREFIX):
+        return True
+    if not action.name.lower().startswith(HAND_FOLLOW_UP_PREFIXES):
+        return False
+    return action.due_date is not None and action.due_date <= today
+
+
+def _next_follow_up_days(lead: Lead) -> int | None:
+    """Days until the next follow-up, counting the touch just sent (None: stop chasing)."""
+    if lead.do_not_contact:  # suppressed while the send was in flight
+        return None
+    if lead.status != Lead.Status.CONTACTED:
+        return FOLLOW_UP_DAYS
+    touches = (
+        lead.messages.filter(status=OutreachMessage.Status.SENT).count()
+        + lead.emails_sent.filter(status=EmailSent.Status.SENT).count()
+    )
+    if touches > len(CONTACTED_FOLLOW_UP_DAYS):
+        return None
+    return CONTACTED_FOLLOW_UP_DAYS[touches - 1]
+
+
+def _record_touch(lead: Lead, follow_up_name: str, follow_up_notes: str) -> None:
+    """Lead/action side effects of a sent DM or email.
+
+    The touch must already be saved as SENT and ``lead`` must be a freshly read, locked row. Sets last_contact,
+    moves a `new` or `qualified` lead to `contacted`, closes the follow-ups this touch answers and schedules the
+    next one.
+    """
+    today = timezone.localdate()
+    lead.last_contact = today
+    update_fields = ["last_contact", "updated_at"]
+    if lead.status in (Lead.Status.NEW, Lead.Status.QUALIFIED):
+        lead.status = Lead.Status.CONTACTED
+        update_fields.append("status")
+    lead.save(update_fields=update_fields)
+
+    for action in lead.actions.filter(status__in=[Action.Status.PENDING, Action.Status.IN_PROGRESS]):
+        if _answers_follow_up(action, today):
+            action.status = Action.Status.COMPLETED
+            _handle_action_completion(action)
+            action.save(update_fields=["status", "completed_at", "updated_at"])
+
+    days = _next_follow_up_days(lead)
+    if days is not None:
+        Action.objects.create(
+            lead=lead, name=follow_up_name, notes=follow_up_notes, due_date=today + timedelta(days=days)
+        )
+
+
+def _apply_sent_effects(lead: Lead, email_sent: EmailSent) -> None:
+    """Side effects of a sent email: ``_record_touch`` with the email follow-up (``lead`` must be locked)."""
+    _record_touch(lead, EMAIL_FOLLOW_UP_NAME, f"{AUTO_FOLLOW_UP_NOTES_PREFIX}email #{email_sent.pk}")
+
+
+class EmailNotRecordedError(ValueError):
+    """The email was delivered but could not be recorded as sent. Never retry it."""
+
+
+def _refuse_duplicate_send(lead: Lead, subject: str, to: list[str]) -> None:
+    """Refuse to send over an unfinished send, or to repeat an email that just went out (call under the lead lock).
+
+    A second click waits on the lock until the first request commits, and by then the first email is SENT.
+    """
+    pending = lead.emails_sent.filter(status=EmailSent.Status.PENDING).first()
+    if pending is not None:
+        raise ValueError(
+            f"A send to this lead is still pending (email #{pending.pk}, started "
+            f"{pending.created_at:%Y-%m-%d %H:%M}). Check Gmail's Sent folder, then resolve it under Sent Emails "
+            "(Mark sent / Mark failed) first."
+        )
+    since = timezone.now() - timedelta(minutes=DUPLICATE_SEND_MINUTES)
+    same = lead.emails_sent.filter(status=EmailSent.Status.SENT, subject=subject, to=to, sent_at__gte=since).first()
+    if same is not None:
+        raise ValueError(f"This email was just sent to {', '.join(to)} (email #{same.pk}); it was not sent again.")
+
+
 def send_email_to_lead(  # noqa: PLR0913
     lead: Lead,
     subject: str,
@@ -863,7 +956,9 @@ def send_email_to_lead(  # noqa: PLR0913
         EmailSent record
 
     Raises:
-        ValueError: If there are unreplaced placeholders or user has no Gmail connection
+        ValueError: If there are unreplaced placeholders, user has no Gmail connection, another send to this lead is
+            unfinished, or the same email just went out
+        EmailNotRecordedError: If the email was delivered but could not be recorded as sent
     """
     from leads.gmail import get_gmail_credentials, send_email_via_gmail
 
@@ -873,17 +968,6 @@ def send_email_to_lead(  # noqa: PLR0913
     unreplaced = validate_no_placeholders(subject, body)
     if unreplaced:
         raise ValueError(f"Unreplaced placeholders found: {', '.join(unreplaced)}")
-
-    # An API send for this lead may be in flight (or unresolved): never send over it. The lead row lock is held to
-    # the end of the surrounding transaction (ATOMIC_REQUESTS), so an API send cannot slip in between.
-    with transaction.atomic():
-        Lead.objects.select_for_update().filter(pk=lead.pk).first()
-        pending = lead.emails_sent.filter(status=EmailSent.Status.PENDING).first()
-    if pending is not None:
-        raise ValueError(
-            f"A send to this lead is still pending (email #{pending.pk}, started {pending.created_at:%Y-%m-%d %H:%M}). "
-            "Check Gmail's Sent folder, then resolve it under Sent Emails (Mark sent / Mark failed) first."
-        )
 
     gmail_connection = _get_gmail_connection(user)
 
@@ -896,19 +980,23 @@ def send_email_to_lead(  # noqa: PLR0913
     from_email = _resolve_from_email(gmail_connection)
     bcc = bcc or []
 
-    # Create the EmailSent record first with PENDING status
-    email_sent = EmailSent.objects.create(
-        lead=lead,
-        contact=contact,
-        template=template,
-        from_email=from_email,
-        to=to,
-        bcc=bcc,
-        subject=subject,
-        body=body,
-        status=EmailSent.Status.PENDING,
-        sent_by=user if isinstance(user, User) else None,
-    )
+    # The checks and our own PENDING row share one transaction under the lead lock. In a Celery worker it commits before
+    # the email goes out; in a request the lock is held to the end, so a second request sees the finished send.
+    with transaction.atomic():
+        refuse_if_do_not_contact(Lead.objects.select_for_update().get(pk=lead.pk))
+        _refuse_duplicate_send(lead, subject, to)
+        email_sent = EmailSent.objects.create(
+            lead=lead,
+            contact=contact,
+            template=template,
+            from_email=from_email,
+            to=to,
+            bcc=bcc,
+            subject=subject,
+            body=body,
+            status=EmailSent.Status.PENDING,
+            sent_by=user if isinstance(user, User) else None,
+        )
 
     try:
         if gmail_connection:
@@ -916,20 +1004,34 @@ def send_email_to_lead(  # noqa: PLR0913
             send_email_via_gmail(credentials, from_email, to, subject, body, bcc or None)
         else:
             _send_via_smtp(subject, body, from_email, to, bcc)
-
-        email_sent.status = EmailSent.Status.SENT
-        email_sent.sent_at = timezone.now()
-        email_sent.save()
-
-        # Update lead's last_contact
-        lead.last_contact = timezone.now().date()
-        lead.save(update_fields=["last_contact"])
-
     except Exception as e:
         email_sent.status = EmailSent.Status.FAILED
         email_sent.error_message = str(e)
         email_sent.save()
         raise
+
+    # Delivered: from here on an error must never mark the email FAILED (that invites a resend). If this save fails, the
+    # row stays PENDING and blocks resends until someone checks Gmail's Sent folder. One gap is left: if the database
+    # connection itself is lost inside a request, the uncommitted PENDING row is lost with it.
+    try:
+        with transaction.atomic():
+            email_sent.status = EmailSent.Status.SENT
+            email_sent.sent_at = timezone.now()
+            email_sent.save()
+    except Exception as e:
+        logger.exception("Email #%s to lead %s was sent but could not be recorded as sent", email_sent.pk, lead.pk)
+        raise EmailNotRecordedError(
+            f"The email to {', '.join(to)} WAS sent, but could not be recorded. Do not send it again: check Gmail's "
+            "Sent folder, then resolve it under Sent Emails."
+        ) from e
+
+    try:
+        with transaction.atomic():
+            _apply_sent_effects(Lead.objects.select_for_update().get(pk=lead.pk), email_sent)
+        # Callers may save their instance later: don't let it undo the update
+        lead.refresh_from_db(fields=["status", "last_contact", "updated_at"])
+    except Exception:
+        logger.exception("Bookkeeping failed after email #%s to lead %s was sent", email_sent.pk, lead.pk)
 
     return email_sent
 
@@ -1099,7 +1201,7 @@ def _ensure_may_send_draft(draft: EmailDraft, user: User | None) -> None:
 def send_email_draft(draft: EmailDraft, user: User | None = None) -> EmailSent:
     """Send an email draft.
 
-    Creates EmailSent record, updates lead's last_contact, and deletes the draft.
+    Creates EmailSent record, updates the lead and its follow-ups (see ``_record_touch``), and deletes the draft.
 
     Args:
         draft: The EmailDraft to send
@@ -1255,10 +1357,9 @@ def mark_message_sent(message: OutreachMessage, user: User | None = None) -> Out
     """Record that a human sent this message by hand.
 
     Sets status/sent_at/sent_by, bumps the lead's last_contact to today, moves a `new` or `qualified` lead to
-    `contacted` (later statuses are never downgraded) and schedules a follow-up Action. Idempotent for already-sent
-    messages.
+    `contacted` (later statuses are never downgraded), closes the follow-ups it answers and schedules the next one
+    (see ``_record_touch``). Idempotent for already-sent messages.
     """
-    today = timezone.localdate()
     with transaction.atomic():
         # Lock the row and re-check, so a concurrent/stale second call creates no second follow-up
         list(OutreachMessage.objects.select_for_update().filter(pk=message.pk))
@@ -1273,18 +1374,10 @@ def mark_message_sent(message: OutreachMessage, user: User | None = None) -> Out
 
         # Re-read the lead so a stale in-memory status can never cause a downgrade
         lead = Lead.objects.select_for_update().get(pk=message.lead_id)
-        lead.last_contact = today
-        update_fields = ["last_contact", "updated_at"]
-        if lead.status in (Lead.Status.NEW, Lead.Status.QUALIFIED):
-            lead.status = Lead.Status.CONTACTED
-            update_fields.append("status")
-        lead.save(update_fields=update_fields)
-
-        Action.objects.create(
-            lead=lead,
-            name=f"Follow up {message.get_channel_display()} DM",
-            notes=f"Follow up on outreach message #{message.pk}",
-            due_date=today + timedelta(days=FOLLOW_UP_DAYS),
+        _record_touch(
+            lead,
+            DM_FOLLOW_UP_NAME.format(channel=message.get_channel_display()),
+            f"{AUTO_FOLLOW_UP_NOTES_PREFIX}outreach message #{message.pk}",
         )
     return message
 
@@ -1312,6 +1405,7 @@ STATUS_FUNNEL: tuple[str, ...] = (
     Lead.Status.REPLIED,
     Lead.Status.QUALIFIED,
     Lead.Status.CALL_BOOKED,
+    Lead.Status.DEMO_DONE,
     Lead.Status.ORG_CREATED,
     Lead.Status.FIRST_EVENT_LIVE,
     Lead.Status.CONVERTED,
@@ -1743,23 +1837,6 @@ class DraftSendResult:
     sent: bool = False
     email_sent_id: int | None = None
     reasons: list[str] = dataclasses.field(default_factory=list)
-
-
-def _apply_sent_effects(lead: Lead, email_sent: EmailSent) -> None:
-    """Lead/action side effects of a first email, matching ``mark_message_sent`` semantics."""
-    today = timezone.localdate()
-    lead.last_contact = today
-    update_fields = ["last_contact", "updated_at"]
-    if lead.status in (Lead.Status.NEW, Lead.Status.QUALIFIED):
-        lead.status = Lead.Status.CONTACTED
-        update_fields.append("status")
-    lead.save(update_fields=update_fields)
-    Action.objects.create(
-        lead=lead,
-        name="Follow up email",
-        notes=f"Follow up on email #{email_sent.pk}",
-        due_date=today + timedelta(days=FOLLOW_UP_DAYS),
-    )
 
 
 def finalize_sent(email_sent: EmailSent, draft_id: int | None = None) -> None:

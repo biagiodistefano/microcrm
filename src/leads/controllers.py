@@ -109,8 +109,8 @@ class LeadController(ControllerBase):
         via the `search` query parameter.
 
         Filter options:
-        - status: Filter by lead status (new, contacted, replied, qualified, call_booked, org_created,
-          first_event_live, converted, lost)
+        - status: Filter by lead status (new, contacted, replied, qualified, call_booked, demo_done,
+          org_created, first_event_live, converted, lost)
         - external_ref: Filter by external reference (case-insensitive exact match)
         - do_not_contact: true/false
         - source: source starts with (case-insensitive)
@@ -807,8 +807,10 @@ class OutreachMessageController(ControllerBase):
     def mark_sent(self, message_id: int) -> OutreachMessage:
         """Record that the message was sent by hand.
 
-        Sets sent_at, updates the lead's last_contact, moves a `new` or `qualified` lead to `contacted` and creates a
-        follow-up action due in 4 days. Idempotent. With a personal API token, `sent_by` is that user.
+        Sets sent_at, updates the lead's last_contact, moves a `new` or `qualified` lead to `contacted`, completes the
+        follow-ups this message answers and schedules the next one: +4 days after the 1st message or email to a
+        `contacted` lead, +7 after the 2nd, none from the 3rd; +4 for later statuses. Idempotent. With a personal API
+        token, `sent_by` is that user.
         """
         message = get_object_or_404(self.get_queryset(), id=message_id)
         return service.mark_message_sent(message, user=get_request_user(self.context.request if self.context else None))

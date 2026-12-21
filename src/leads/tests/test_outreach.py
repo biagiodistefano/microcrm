@@ -9,6 +9,7 @@ import pytest
 from django.contrib import admin as django_admin
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
+from django.contrib.messages import get_messages
 from django.contrib.messages.storage.fallback import FallbackStorage
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import HttpRequest
@@ -148,7 +149,7 @@ class TestMarkSent:
         assert action.due_date == timezone.localdate() + timedelta(days=4)
         assert action.status == Action.Status.PENDING
 
-    @pytest.mark.parametrize("status", ["contacted", "replied", "call_booked", "converted", "lost"])
+    @pytest.mark.parametrize("status", ["contacted", "replied", "call_booked", "demo_done", "converted", "lost"])
     def test_no_status_change_for_non_new(self, lead: Lead, status: str) -> None:
         Lead.objects.filter(pk=lead.pk).update(status=status)
         service.mark_message_sent(msg(lead, "facebook"), None)
@@ -625,12 +626,15 @@ class TestOutreachAdmin:
         for name, status in [
             ("set_status_replied", "replied"),
             ("set_status_call_booked", "call_booked"),
+            ("set_status_demo_done", "demo_done"),
             ("set_status_org_created", "org_created"),
             ("set_status_first_event_live", "first_event_live"),
         ]:
-            getattr(la, name)(req, Lead.objects.filter(pk=lead.pk))
+            # filtered by the old status, as when the changelist is filtered: the count must not be re-queried
+            getattr(la, name)(req, Lead.objects.filter(pk=lead.pk, status=lead.status))
             lead.refresh_from_db()
             assert lead.status == status
+            assert str(list(get_messages(req))[-1]).startswith("Updated 1 leads")
             assert "background" in la.display_status(lead)
 
 
@@ -640,5 +644,6 @@ def test_dashboard_chart_lists_all_statuses() -> None:
     from crm.dashboard import _get_chart_data
 
     data = _get_chart_data()
-    assert len(json.loads(data["status_labels"])) == len(Lead.Status) == 9
+    assert len(json.loads(data["status_labels"])) == len(Lead.Status) == 10
     assert "Call booked" in json.loads(data["status_labels"])
+    assert "Demo done" in json.loads(data["status_labels"])
