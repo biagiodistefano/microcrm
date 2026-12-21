@@ -1804,6 +1804,11 @@ class EmailDraftAdmin(SimpleHistoryAdmin, ModelAdmin):  # type: ignore[misc]
         """
         from django.http import HttpResponseRedirect
 
+        # A second click waits here until the first request is done; saving the instance would bring the draft back
+        if not models.EmailDraft.objects.select_for_update().filter(pk=instance.pk).exists():
+            messages.error(request, "This draft was already sent or deleted; nothing was sent.")
+            return HttpResponseRedirect(reverse("admin:leads_emaildraft_changelist"))
+
         # Save form data first if this is a POST with form fields
         if request.method == "POST" and "subject" in request.POST:
             # Update instance with form data before sending

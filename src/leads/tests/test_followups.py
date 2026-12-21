@@ -5,10 +5,16 @@ from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.contrib.admin.sites import AdminSite
+from django.contrib.auth.models import User
+from django.contrib.messages.storage.fallback import FallbackStorage
 from django.db import DatabaseError, connection, transaction
+from django.test import RequestFactory
 from django.utils import timezone
+from ninja.errors import HttpError
 
 from leads import service
+from leads.admin import EmailDraftAdmin
 from leads.models import Action, EmailDraft, EmailSent, Lead, OutreachMessage
 
 pytestmark = pytest.mark.django_db
@@ -225,7 +231,7 @@ class TestAdminSendPath:
                 raise DatabaseError("lost connection")
             real_save(self, *args, **kwargs)
 
-        with patch.object(EmailSent, "save", save):
+        with patch.object(EmailSent, "save", save), pytest.raises(service.EmailNotRecordedError, match="WAS sent"):
             send_admin_email(lead)
         assert EmailSent.objects.get(lead=lead).status == EmailSent.Status.PENDING
         with pytest.raises(ValueError, match="still pending"):
@@ -244,6 +250,42 @@ class TestAdminSendPath:
         with patch.object(EmailSent.objects, "create", create):
             send_admin_email(lead)
         assert depths == [outside + 1]
+
+
+class TestNeverTwice:
+    def test_same_email_right_after_is_refused(self, lead: Lead) -> None:
+        send_admin_email(lead)
+        with pytest.raises(ValueError, match="just sent"):
+            send_admin_email(lead)
+        assert EmailSent.objects.filter(lead=lead).count() == 1
+        service.send_email_to_lead(lead, "Another subject", "<p>b</p>", ["org@example.com"])
+        service.send_email_to_lead(lead, "S", "<p>b</p>", ["someone-else@example.com"])
+
+    def test_same_email_later_is_allowed(self, lead: Lead) -> None:
+        first = send_admin_email(lead)
+        EmailSent.objects.filter(pk=first.pk).update(sent_at=timezone.now() - timedelta(minutes=11))
+        assert send_admin_email(lead).status == EmailSent.Status.SENT
+
+    def test_do_not_contact_set_since_the_lead_was_loaded(self, lead: Lead) -> None:
+        Lead.objects.filter(pk=lead.pk).update(do_not_contact=True)
+        assert lead.do_not_contact is False
+        with pytest.raises(HttpError, match="do not contact"):
+            send_admin_email(lead)
+        assert not EmailSent.objects.exists()
+
+    def test_second_click_on_send_draft(self, admin_user: User, lead: Lead) -> None:
+        """The second request loaded the draft before the first one deleted it."""
+        draft = EmailDraft.objects.create(lead=lead, subject="S", body="B", to=["x@y.z"], assigned_to=admin_user)
+        stale = EmailDraft.objects.get(pk=draft.pk)
+        draft.delete()
+        request = RequestFactory().post("/x/", {"subject": "S", "body": "B", "to": "x@y.z"})
+        request.user = admin_user
+        request.session = {}  # type: ignore[assignment]
+        request._messages = FallbackStorage(request)  # type: ignore[attr-defined]
+        with patch("leads.service.send_email_to_lead") as send:
+            EmailDraftAdmin(EmailDraft, AdminSite()).send_draft(request, stale)
+        send.assert_not_called()
+        assert not EmailDraft.objects.exists()
 
 
 @pytest.mark.parametrize("send", [send_admin_email, send_token_email])

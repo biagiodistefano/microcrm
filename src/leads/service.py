@@ -72,6 +72,7 @@ SIGNATURE_SEPARATOR = "<p><br></p><p>--</p>"
 SIGNATURE_MARKER = "data-revel-signature"
 MAX_SEND_BATCH = 10
 STALE_PENDING_MINUTES = 15
+DUPLICATE_SEND_MINUTES = 10  # an identical email to the same recipients within this window is a double click
 
 logger = logging.getLogger(__name__)
 
@@ -904,6 +905,28 @@ def _apply_sent_effects(lead: Lead, email_sent: EmailSent) -> None:
     _record_touch(lead, EMAIL_FOLLOW_UP_NAME, f"{AUTO_FOLLOW_UP_NOTES_PREFIX}email #{email_sent.pk}")
 
 
+class EmailNotRecordedError(ValueError):
+    """The email was delivered but could not be recorded as sent. Never retry it."""
+
+
+def _refuse_duplicate_send(lead: Lead, subject: str, to: list[str]) -> None:
+    """Refuse to send over an unfinished send, or to repeat an email that just went out (call under the lead lock).
+
+    A second click waits on the lock until the first request commits, and by then the first email is SENT.
+    """
+    pending = lead.emails_sent.filter(status=EmailSent.Status.PENDING).first()
+    if pending is not None:
+        raise ValueError(
+            f"A send to this lead is still pending (email #{pending.pk}, started "
+            f"{pending.created_at:%Y-%m-%d %H:%M}). Check Gmail's Sent folder, then resolve it under Sent Emails "
+            "(Mark sent / Mark failed) first."
+        )
+    since = timezone.now() - timedelta(minutes=DUPLICATE_SEND_MINUTES)
+    same = lead.emails_sent.filter(status=EmailSent.Status.SENT, subject=subject, to=to, sent_at__gte=since).first()
+    if same is not None:
+        raise ValueError(f"This email was just sent to {', '.join(to)} (email #{same.pk}); it was not sent again.")
+
+
 def send_email_to_lead(  # noqa: PLR0913
     lead: Lead,
     subject: str,
@@ -933,7 +956,9 @@ def send_email_to_lead(  # noqa: PLR0913
         EmailSent record
 
     Raises:
-        ValueError: If there are unreplaced placeholders or user has no Gmail connection
+        ValueError: If there are unreplaced placeholders, user has no Gmail connection, another send to this lead is
+            unfinished, or the same email just went out
+        EmailNotRecordedError: If the email was delivered but could not be recorded as sent
     """
     from leads.gmail import get_gmail_credentials, send_email_via_gmail
 
@@ -955,17 +980,11 @@ def send_email_to_lead(  # noqa: PLR0913
     from_email = _resolve_from_email(gmail_connection)
     bcc = bcc or []
 
-    # Another send to this lead may be in flight (or unresolved): never send over it. The check and our own PENDING row
-    # share one transaction under the lead lock, so two sends can't both pass, in a request or in a Celery worker.
+    # The checks and our own PENDING row share one transaction under the lead lock. In a Celery worker it commits before
+    # the email goes out; in a request the lock is held to the end, so a second request sees the finished send.
     with transaction.atomic():
-        Lead.objects.select_for_update().filter(pk=lead.pk).first()
-        pending = lead.emails_sent.filter(status=EmailSent.Status.PENDING).first()
-        if pending is not None:
-            raise ValueError(
-                f"A send to this lead is still pending (email #{pending.pk}, started "
-                f"{pending.created_at:%Y-%m-%d %H:%M}). Check Gmail's Sent folder, then resolve it under Sent Emails "
-                "(Mark sent / Mark failed) first."
-            )
+        refuse_if_do_not_contact(Lead.objects.select_for_update().get(pk=lead.pk))
+        _refuse_duplicate_send(lead, subject, to)
         email_sent = EmailSent.objects.create(
             lead=lead,
             contact=contact,
@@ -991,17 +1010,20 @@ def send_email_to_lead(  # noqa: PLR0913
         email_sent.save()
         raise
 
-    # Delivered: from here on an error must never mark the email FAILED (that invites a resend). If this save fails,
-    # the row stays PENDING and blocks resends until someone checks Gmail's Sent folder.
+    # Delivered: from here on an error must never mark the email FAILED (that invites a resend). If this save fails, the
+    # row stays PENDING and blocks resends until someone checks Gmail's Sent folder. One gap is left: if the database
+    # connection itself is lost inside a request, the uncommitted PENDING row is lost with it.
     try:
         with transaction.atomic():
             email_sent.status = EmailSent.Status.SENT
             email_sent.sent_at = timezone.now()
             email_sent.save()
-    except Exception:
+    except Exception as e:
         logger.exception("Email #%s to lead %s was sent but could not be recorded as sent", email_sent.pk, lead.pk)
-        email_sent.refresh_from_db()
-        return email_sent
+        raise EmailNotRecordedError(
+            f"The email to {', '.join(to)} WAS sent, but could not be recorded. Do not send it again: check Gmail's "
+            "Sent folder, then resolve it under Sent Emails."
+        ) from e
 
     try:
         with transaction.atomic():

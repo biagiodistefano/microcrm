@@ -5,7 +5,7 @@
   {% if action == "sent" %}
   <p>Only do this if each email below shows in Gmail's <strong>Sent</strong> folder. A new or qualified lead becomes
   <em>contacted</em>, last contact is set to today, the follow-ups this email answers are completed, the next one is
-  scheduled (none after the third message) and any matching draft is removed.</p>
+  scheduled if there is one (not after the third message to a contacted lead, and never for do not contact) and any matching draft is removed.</p>
   {% else %}
   <p>Only do this if each email below does <strong>not</strong> show in Gmail's Sent folder. The lead can then be emailed again.</p>
   {% endif %}
