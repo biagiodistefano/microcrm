@@ -427,7 +427,7 @@ DOMAIN=crm.example.com
 **How `DOMAIN` works in `settings.py`:**
 ```python
 if DOMAIN:
-    ALLOWED_HOSTS = [DOMAIN]                    # e.g., ["crm.example.com"]
+    ALLOWED_HOSTS = [DOMAIN]  # e.g., ["crm.example.com"]
     CSRF_TRUSTED_ORIGINS = [f"https://{DOMAIN}"]  # e.g., ["https://crm.example.com"]
 ```
 
